@@ -61,74 +61,98 @@ text = text.replace(
     1,
 )
 
-# x86 publishes both legacy and UEFI images. Always derive the runtime flag from the actual boot mode.
-marker = '# DATOUT_RUNTIME_BOOT_FLAG'
-if marker not in text:
-    needle = 'TARGET_SUBTARGET="$(cut -d \'/\' -f2 <<< ${DISTRIB_TARGET})"\n'
-    block = '''TARGET_SUBTARGET="$(cut -d '/' -f2 <<< ${DISTRIB_TARGET})"
-\t# DATOUT_RUNTIME_BOOT_FLAG
-\tif [[ "${TARGET_BOARD}" == "x86" ]]; then
-\t\tbase_target_flag="${TARGET_FLAG}"
-\t\tcase "${base_target_flag}" in
-\t\t\t*UEFI) base_target_flag="${base_target_flag%UEFI}" ;;
-\t\t\t*Legacy) base_target_flag="${base_target_flag%Legacy}" ;;
-\t\tesac
-\t\t[[ -n "${base_target_flag}" ]] || base_target_flag="OpenWrt"
+# Normalize the raw shell-quoted DISTRIB_TARGET before deriving board/subtarget.
+# Upstream GET_VARIABLE returns the value exactly as written in /etc/openwrt_release.
+target_parse_marker = '# DATOUT_NORMALIZE_DISTRIB_TARGET'
+target_parse_anchor = re.compile(
+    r'(?m)^[ \t]*DISTRIB_TARGET="\$\(GET_VARIABLE DISTRIB_TARGET /etc/openwrt_release\)"\r?\n'
+    r'^[ \t]*TARGET_BOARD="\$\(cut -d \'/\' -f1 <<< \$\{DISTRIB_TARGET\}\)"\r?\n'
+    r'^[ \t]*TARGET_SUBTARGET="\$\(cut -d \'/\' -f2 <<< \$\{DISTRIB_TARGET\}\)"\r?\n'
+)
+target_parse = r'''DISTRIB_TARGET="$(GET_VARIABLE DISTRIB_TARGET /etc/openwrt_release)"
+# DATOUT_NORMALIZE_DISTRIB_TARGET
+DISTRIB_TARGET="${DISTRIB_TARGET//[[:space:]]/}"
+DISTRIB_TARGET="${DISTRIB_TARGET#\'}"
+DISTRIB_TARGET="${DISTRIB_TARGET%\'}"
+DISTRIB_TARGET="${DISTRIB_TARGET#\"}"
+DISTRIB_TARGET="${DISTRIB_TARGET%\"}"
+if [[ "${DISTRIB_TARGET}" != */* || "${DISTRIB_TARGET}" == */*/* ]]; then
+	LOGGER "DISTRIB_TARGET 无效: [${DISTRIB_TARGET}],无法安全识别设备目标,已取消升级"
+	ECHO r "设备目标信息无效,为避免选择错误固件,已停止自动升级"
+	exit 2
+fi
+TARGET_BOARD="${DISTRIB_TARGET%%/*}"
+TARGET_SUBTARGET="${DISTRIB_TARGET#*/}"
+if [[ -z "${TARGET_BOARD}" || -z "${TARGET_SUBTARGET}" ]]; then
+	LOGGER "DISTRIB_TARGET 不完整: [${DISTRIB_TARGET}],已取消升级"
+	ECHO r "设备目标信息不完整,已停止自动升级"
+	exit 2
+fi
+LOGGER "设备目标解析: [${DISTRIB_TARGET}] -> [${TARGET_BOARD}/${TARGET_SUBTARGET}]"
+# DATOUT_RUNTIME_BOOT_FLAG
+if [[ "${TARGET_BOARD}" == "x86" ]]; then
+	base_target_flag="${TARGET_FLAG}"
+	case "${base_target_flag}" in
+		*UEFI) base_target_flag="${base_target_flag%UEFI}" ;;
+		*Legacy) base_target_flag="${base_target_flag%Legacy}" ;;
+	esac
+	[[ -n "${base_target_flag}" ]] || base_target_flag="OpenWrt"
 
-\t\t# EFI sysfs absent is not proof of Legacy. Check early kernel boot logs.
-\t\tif [[ -d /sys/firmware/efi ]]; then
-\t\t\truntime_boot_mode="UEFI"
-\t\telse
-\t\t\truntime_boot_log="$(dmesg 2>/dev/null)" || runtime_boot_log=""
-\t\t\tif grep -qiE '(^|[[:space:]])efi:[[:space:]]+EFI v[0-9]' <<< "${runtime_boot_log}"; then
-\t\t\t\truntime_boot_mode="UEFI"
-\t\t\telif [[ -n "${runtime_boot_log}" ]] && grep -qiE '(^|[[:space:]])Linux version [0-9]' <<< "${runtime_boot_log}"; then
-\t\t\t\t# Linux version alone cannot prove Legacy: verify the installed boot
-\t\t\t\t# partition's ext4 layout before selecting a BIOS combined image.
-\t\t\t\truntime_boot_fstype=""
-\t\t\t\truntime_cmdline=" $(cat /proc/cmdline 2>/dev/null) "
-\t\t\t\tif [[ "${runtime_cmdline}" == *" root=PARTUUID="* ]]; then
-\t\t\t\t\truntime_root_partuuid="${runtime_cmdline#* root=PARTUUID=}"
-\t\t\t\t\truntime_root_partuuid="${runtime_root_partuuid%%[[:space:]]*}"
-\t\t\t\t\tfor runtime_uevent in /sys/class/block/*/uevent; do
-\t\t\t\t\t\tif grep -Fxq "PARTUUID=${runtime_root_partuuid}" "${runtime_uevent}" 2>/dev/null; then
-\t\t\t\t\t\t\truntime_root_sysdir="$(readlink -f "$(dirname "${runtime_uevent}")")"
-\t\t\t\t\t\t\truntime_disk_sysdir="$(dirname "${runtime_root_sysdir}")"
-\t\t\t\t\t\t\tfor runtime_partition in "${runtime_disk_sysdir}"/*/partition; do
-\t\t\t\t\t\t\t\tif [[ -r "${runtime_partition}" ]] && [[ "$(cat "${runtime_partition}")" == "1" ]]; then
-\t\t\t\t\t\t\t\t\truntime_boot_device="/dev/$(basename "$(dirname "${runtime_partition}")")"
-\t\t\t\t\t\t\t\t\tif command -v blkid >/dev/null 2>&1; then
-\t\t\t\t\t\t\t\t\t\truntime_boot_fstype="$(blkid -s TYPE -o value "${runtime_boot_device}" 2>/dev/null)"
-\t\t\t\t\t\t\t\t\tfi
-\t\t\t\t\t\t\t\t\tif [[ -z "${runtime_boot_fstype}" ]] && command -v block >/dev/null 2>&1; then
-\t\t\t\t\t\t\t\t\t\truntime_boot_fstype="$(block info "${runtime_boot_device}" 2>/dev/null | sed -n 's/.*TYPE="\\([^"]*\\)".*/\\1/p')"
-\t\t\t\t\t\t\t\t\tfi
-\t\t\t\t\t\t\t\tfi
-\t\t\t\t\t\t\tdone
-\t\t\t\t\t\t\tbreak
-\t\t\t\t\t\tfi
-\t\t\t\t\tdone
-\t\t\t\tfi
-\t\t\t\tif [[ "${runtime_boot_fstype}" == "ext4" ]]; then
-\t\t\t\t\truntime_boot_mode="Legacy"
-\t\t\t\telse
-\t\t\t\t\tLOGGER "x86 启动模式不确定: EFI sysfs 缺失,启动分区文件系统为 [${runtime_boot_fstype:-unknown}],已取消升级"
-\t\t\t\t\tECHO r "无法确认 Legacy 启动及固件布局,已停止自动升级"
-\t\t\t\t\texit 2
-\t\t\t\tfi
-\t\t\telse
-\t\t\t\tLOGGER "x86 启动模式无法确认: EFI 接口缺失且无法验证启动日志,已取消升级"
-\t\t\t\tECHO r "无法确认 x86 启动模式,为避免刷错 Legacy/UEFI 固件,已停止自动升级"
-\t\t\t\texit 2
-\t\t\tfi
-\t\tfi
-\t\tTARGET_FLAG="${base_target_flag}${runtime_boot_mode}"
-\t\tLOGGER "x86 启动模式检测: ${runtime_boot_mode}; 固件标签: [${TARGET_FLAG}]"
-\tfi
+	# EFI sysfs absent is not proof of Legacy. Check early kernel boot logs.
+	if [[ -d /sys/firmware/efi ]]; then
+		runtime_boot_mode="UEFI"
+	else
+		runtime_boot_log="$(dmesg 2>/dev/null)" || runtime_boot_log=""
+		if grep -qiE '(^|[[:space:]])efi:[[:space:]]+EFI v[0-9]' <<< "${runtime_boot_log}"; then
+			runtime_boot_mode="UEFI"
+		elif [[ -n "${runtime_boot_log}" ]] && grep -qiE '(^|[[:space:]])Linux version [0-9]' <<< "${runtime_boot_log}"; then
+			# Linux version alone cannot prove Legacy: verify the installed boot
+			# partition's ext4 layout before selecting a BIOS combined image.
+			runtime_boot_fstype=""
+			runtime_cmdline=" $(cat /proc/cmdline 2>/dev/null) "
+			if [[ "${runtime_cmdline}" == *" root=PARTUUID="* ]]; then
+				runtime_root_partuuid="${runtime_cmdline#* root=PARTUUID=}"
+				runtime_root_partuuid="${runtime_root_partuuid%%[[:space:]]*}"
+				for runtime_uevent in /sys/class/block/*/uevent; do
+					if grep -Fxq "PARTUUID=${runtime_root_partuuid}" "${runtime_uevent}" 2>/dev/null; then
+						runtime_root_sysdir="$(readlink -f "$(dirname "${runtime_uevent}")")"
+						runtime_disk_sysdir="$(dirname "${runtime_root_sysdir}")"
+						for runtime_partition in "${runtime_disk_sysdir}"/*/partition; do
+							if [[ -r "${runtime_partition}" ]] && [[ "$(cat "${runtime_partition}")" == "1" ]]; then
+								runtime_boot_device="/dev/$(basename "$(dirname "${runtime_partition}")")"
+								if command -v blkid >/dev/null 2>&1; then
+									runtime_boot_fstype="$(blkid -s TYPE -o value "${runtime_boot_device}" 2>/dev/null)"
+								fi
+								if [[ -z "${runtime_boot_fstype}" ]] && command -v block >/dev/null 2>&1; then
+									runtime_boot_fstype="$(block info "${runtime_boot_device}" 2>/dev/null | sed -n 's/.*TYPE="\([^"]*\)".*/\1/p')"
+								fi
+							fi
+						done
+						break
+					fi
+					done
+				fi
+				if [[ "${runtime_boot_fstype}" == "ext4" ]]; then
+					runtime_boot_mode="Legacy"
+				else
+					LOGGER "x86 启动模式不确定: EFI sysfs 缺失,启动分区文件系统为 [${runtime_boot_fstype:-unknown}],已取消升级"
+					ECHO r "无法确认 Legacy 启动及固件布局,已停止自动升级"
+					exit 2
+				fi
+		else
+			LOGGER "x86 启动模式无法确认: EFI 接口缺失且无法验证启动日志,已取消升级"
+			ECHO r "无法确认 x86 启动模式,为避免刷错 Legacy/UEFI 固件,已停止自动升级"
+			exit 2
+		fi
+	fi
+	TARGET_FLAG="${base_target_flag}${runtime_boot_mode}"
+	LOGGER "x86 启动模式检测: ${runtime_boot_mode}; 固件标签: [${TARGET_FLAG}]"
+fi
 '''
-    if needle not in text:
-        raise SystemExit('Unable to insert x86 runtime flag: anchor not found')
-    text = text.replace(needle, block, 1)
+if target_parse_marker not in text:
+    text, count = target_parse_anchor.subn(lambda _match: target_parse, text, count=1)
+    if count != 1:
+        raise SystemExit('Unable to replace upstream DISTRIB_TARGET parsing block: anchor not found')
 
 # Tighten x86 firmware selection to the complete boot-mode-specific label.
 x86_match = """\tInfo=$(grep \"AutoBuild-${OP_REPO}-${TARGET_PROFILE}\" ${API_File} | grep \"${TARGET_FLAG}\" | awk 'BEGIN {MAX = 0} {if ($6+0 > MAX+0) {MAX=$6 ;content=$0} } END {print content}')\n"""
@@ -180,6 +204,7 @@ if '# DATOUT_DISABLE_SELF_UPDATE' not in text:
 required = [
     '${Github_API}@@3',
     '/releases/tags/AutoUpdate',
+    '# DATOUT_NORMALIZE_DISTRIB_TARGET',
     '# DATOUT_RUNTIME_BOOT_FLAG',
     '# DATOUT_DISABLE_SELF_UPDATE',
     '# DATOUT_X86_ASSET_GUARD',

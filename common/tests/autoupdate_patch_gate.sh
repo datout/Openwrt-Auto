@@ -59,10 +59,18 @@ cat > "${script}" <<'UPSTREAM'
 #!/bin/bash
 Github_API="https://api.github.com/repos/${Firmware_Author}/releases/latest"
 Proxy_Type="All"
+function LOGGER() { :; }
+function ECHO() { :; }
 function DUMMY_API() {
 	curl --url "${Github_API}@@1 $(Proxy_X ${Github_Release}/API G@@1 F@@1 E@@1)"
 }
+function GET_VARIABLE() {
+	[[ "$1" == "DISTRIB_TARGET" ]] || return 1
+	printf '%s\n' "${FIXTURE_DISTRIB_TARGET:-'x86/64'}"
+}
 function LOAD_VARIABLE() {
+	DISTRIB_TARGET="$(GET_VARIABLE DISTRIB_TARGET /etc/openwrt_release)"
+	TARGET_BOARD="$(cut -d '/' -f1 <<< ${DISTRIB_TARGET})"
 	TARGET_SUBTARGET="$(cut -d '/' -f2 <<< ${DISTRIB_TARGET})"
 			ECHO r "未检测到环境变量: [${i}]"
 			sleep 1
@@ -88,10 +96,38 @@ UPSTREAM
 cp "${script}" "${WORK_DIR}/upstream-original"
 Patch_Autoupdate || fail 'valid upstream fixture could not be patched'
 bash -n "${script}" || fail 'patched upstream syntax is invalid'
-for marker in DATOUT_RUNTIME_BOOT_FLAG DATOUT_X86_ASSET_GUARD DATOUT_DISABLE_SELF_UPDATE; do
+for marker in DATOUT_NORMALIZE_DISTRIB_TARGET DATOUT_RUNTIME_BOOT_FLAG DATOUT_X86_ASSET_GUARD DATOUT_DISABLE_SELF_UPDATE; do
   grep -q "${marker}" "${script}" || fail "patched upstream missing ${marker}"
 done
 [[ -s "${script}.upstream" ]] || fail 'upstream backup was not created'
+
+# Execute the actual patched LOAD_VARIABLE with the quoted value from /etc/openwrt_release.
+mkdir -p "${WORK_DIR}/fake-efi" "${WORK_DIR}/bin"
+sed -i "s@/sys/firmware/efi@${WORK_DIR}/fake-efi@g" "${script}"
+printf '#!/bin/sh\nexit 1\n' > "${WORK_DIR}/bin/dmesg"
+chmod +x "${WORK_DIR}/bin/dmesg"
+FIXTURE_DISTRIB_TARGET="'x86/64'" PATH="${WORK_DIR}/bin:${PATH}" \
+  bash -c '
+    source "$1"
+    TARGET_FLAG=LedeLegacy
+    LOAD_VARIABLE
+    [[ "$DISTRIB_TARGET" == "x86/64" ]]
+    [[ "$TARGET_BOARD" == "x86" ]]
+    [[ "$TARGET_SUBTARGET" == "64" ]]
+    [[ "$TARGET_FLAG" == "LedeUEFI" ]]
+  ' _ "${script}" || fail 'patched LOAD_VARIABLE did not normalize the quoted x86 target'
+
+# An unexpected upstream change to the target-parsing block MUST stop the patch.
+cp "${WORK_DIR}/upstream-original" "${script}"
+python3 - "${script}" <<'PY_REMOVE_TARGET_ANCHOR'
+from pathlib import Path
+import sys
+path = Path(sys.argv[1])
+lines = path.read_text(encoding="utf-8").splitlines()
+lines = [line for line in lines if 'TARGET_BOARD="$(cut -d' not in line]
+path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+PY_REMOVE_TARGET_ANCHOR
+if Patch_Autoupdate >/dev/null 2>&1; then fail 'changed DISTRIB_TARGET parsing anchor was accepted'; fi
 
 # An unexpected upstream change MUST fail the patch and hence the build.
 cp "${WORK_DIR}/upstream-original" "${script}"
